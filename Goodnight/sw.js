@@ -1,7 +1,7 @@
 /* 나의 꿀잠 — 서비스 워커
    앱 파일과 폰트를 캐시해서 인터넷 없이도 열리게 합니다.
    index.html 등을 고친 뒤에는 아래 CACHE_VERSION 숫자를 올려 주세요. */
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v4';
 const APP_CACHE = 'kkuljam-app-' + CACHE_VERSION;
 const FONT_CACHE = 'kkuljam-font-' + CACHE_VERSION;
 const APP_FILES = [

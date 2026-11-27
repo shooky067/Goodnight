@@ -237,6 +237,8 @@ main {
 .track[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent) 70%, transparent); background: linear-gradient(160deg, var(--accent-soft), var(--surface) 70%); }
 .track:active { transform: scale(.97); }
 .player .btn { padding-left: 8px; padding-right: 8px; white-space: nowrap; }
+.player.card.accent { background: linear-gradient(135deg, var(--accent-soft), transparent), var(--surface); }
+.ico { width: 26px; height: 26px; fill: currentColor; }
 .player { position: sticky; bottom: calc(var(--tabbar-h) + 10px + var(--sab)); z-index: 10; }
 
 /* ================= 홈 ================= */
@@ -650,7 +652,7 @@ button:disabled, button[aria-disabled="true"] { cursor: not-allowed !important; 
    나의 꿀잠 — 앱 본체
    ========================================================= */
 const APP_NAME = '나의 꿀잠';
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.3.0';
 const FORMAT_VERSION = 2;
 
 /* ---------- 작은 도구들 ---------- */
@@ -702,7 +704,7 @@ function defaultData() {
   return {
     settings: {
       masterVol: 40, timerMin: 30, customMin: 120, fadeMin: 2, sleepBg: 'stars', showClock: true, showRemain: true,
-      allowScreenOff: false, lastMix: { name: '비 오는 밤', sounds: { rain: 70, brown: 35 } },
+      allowScreenOff: true, lastMix: { name: '비 오는 밤', sounds: { rain: 70, brown: 35 } },
       breath: { method: 'calm', mode: 'time', minutes: 5, cycles: 8, cue: true, voiceOnly: false, vibrate: false },
       relax: { voice: true, kind: 'scan', minutes: 10 },
       reminderTime: '22:30', audioCheck: null, firstRunAt: Date.now(), lastBackupAt: 0, backupNoticeHideUntil: 0,
@@ -934,6 +936,7 @@ const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
 const LOOP_LEN = 40;   // 반복 길이(초)
 const XFADE = 3;       // 이음새 크로스페이드(초)
 const FADE_IN = 2.5;   // 시작 페이드 인(초)
+const BG_LOOKAHEAD = 480; // 백그라운드에서 미리 예약해 두는 시간(초)
 
 const G = (ctx, v = 1) => { const g = ctx.createGain(); g.gain.value = v; return g; };
 const F = (ctx, type, f, Q = 0.707) => { const n = ctx.createBiquadFilter(); n.type = type; n.frequency.value = f; n.Q.value = Q; return n; };
@@ -1254,6 +1257,7 @@ const Audio = {
   ensure() {
     if (!this.ok) return null;
     if (this.ctx) return this.ctx;
+    this.playbackSession();
     try {
       const ctx = new AC({ latencyHint: 'playback' });
       this.ctx = ctx;
@@ -1272,13 +1276,25 @@ const Audio = {
       if (!this.sd) { lim.connect(ctx.destination); this.out = 'direct'; }
       this.timers.push(setInterval(() => this.tickEvents(), 1500));
       this.timers.push(setInterval(() => this.tickDrift(), 12000));
-      document.addEventListener('visibilitychange', () => this.tickEvents());
-      ctx.onstatechange = () => { if (typeof SleepUI !== 'undefined') SleepUI.updateInfo(); };
+      // 화면이 꺼지거나 다른 앱으로 넘어가기 직전에 앞으로 들을 소리를 넉넉히 예약
+      const ahead = () => this.tickEvents(true);
+      document.addEventListener('visibilitychange', ahead);
+      document.addEventListener('freeze', ahead);
+      window.addEventListener('pagehide', ahead);
+      window.addEventListener('blur', ahead);
+      ctx.onstatechange = () => { if (typeof SleepUI !== 'undefined') SleepUI.updateInfo(); if (typeof Player !== 'undefined') Player.onCtxState(); };
+      // 전화·알람·이어폰 분리 등으로 시스템이 재생을 멈춘 경우
+      this.el.addEventListener('pause', () => { if (!this._selfPause && typeof Player !== 'undefined') Player.systemPaused(); });
       return ctx;
     } catch (e) { this.ok = false; this.failed = true; return null; }
   },
+  /** 아이폰(iOS 17+): 이 소리를 '음악 재생'으로 알려서 잠금·백그라운드·무음 스위치에서도 계속 나오게 */
+  playbackSession() {
+    try { if (navigator.audioSession && navigator.audioSession.type !== 'playback') navigator.audioSession.type = 'playback'; } catch (e) {}
+  },
   /** 반드시 터치/클릭 처리 안에서 호출 (브라우저 자동재생 정책) */
   unlock() {
+    this.playbackSession();
     const ctx = this.ensure(); if (!ctx) return false;
     if (ctx.state !== 'running') ctx.resume().catch(() => {});
     if (this.out === 'stream') {
@@ -1364,10 +1380,10 @@ const Audio = {
     if (v.evUntil < now) v.evUntil = now;
     while (v.evUntil < now + look) { const a = v.evUntil, b = a + 5; def.events(this.ctx, v.evIn, a, b, v.st); v.evUntil = b; }
   },
-  tickEvents() {
+  tickEvents(force) {
     if (!this.ctx || this.ctx.state !== 'running') return;
-    // 화면이 꺼지거나 가려지면 타이머가 느려지므로 더 멀리 예약해 둔다
-    const look = document.hidden ? 150 : 15;
+    // 화면이 꺼지거나 가려지면 기기가 앱의 계산을 멈출 수 있으므로 8분 앞까지 미리 예약
+    const look = document.hidden || force === true ? BG_LOOKAHEAD : 15;
     Object.values(this.voices).forEach((v) => this.tickVoice(v, look));
   },
   tickDrift() {
@@ -1380,24 +1396,13 @@ const Audio = {
       if (def.tone) v.tone.frequency.setTargetAtTime(def.tone * rand(0.78, 1.05), t, 8);
     });
   },
-  /** 화면이 꺼질 때 대비: 잠금 화면 컨트롤 */
-  mediaSession(title) {
-    if (!('mediaSession' in navigator)) return;
-    try {
-      navigator.mediaSession.metadata = new MediaMetadata({ title: APP_NAME, artist: title || '수면 소리', album: '꿀잠',
-        artwork: [{ src: './icons/icon-192.png', sizes: '192x192', type: 'image/png' }, { src: './icons/icon-512.png', sizes: '512x512', type: 'image/png' }] });
-      navigator.mediaSession.setActionHandler('play', () => Session.resumeSound());
-      navigator.mediaSession.setActionHandler('pause', () => Session.pauseSound());
-      try { navigator.mediaSession.setActionHandler('stop', () => Session.end('stopped')); } catch (e) {}
-      navigator.mediaSession.playbackState = 'playing';
-    } catch (e) {}
-  },
+  mediaSession(title) { if (typeof Player !== 'undefined') Player.updateLockScreen(title); },
   idleSuspend() {
     clearTimeout(this._idle);
     this._idle = setTimeout(() => {
       if (!this.isPlaying() && !Breath.running && !AudioCheck.running && this.ctx && this.ctx.state === 'running') {
         this.ctx.suspend().catch(() => {});
-        if (this.el && this.out === 'stream') this.el.pause();
+        if (this.el && this.out === 'stream') { this._selfPause = true; this.el.pause(); setTimeout(() => { this._selfPause = false; }, 300); }
         if ('mediaSession' in navigator) try { navigator.mediaSession.playbackState = 'paused'; } catch (e) {}
       }
     }, 2500);
@@ -1501,24 +1506,82 @@ function buildSatie() { // 사티: 짐노페디 1번 (도입부를 짧게 편곡
   const lh = parseVoice(Array.from({ length: bars }, (_, i) => (i % 2 ? 'D2:1 A3+C#4+F#4:2' : 'G2:1 B3+D4+F#4:2')).join(' '), 0.34);
   return makePiece([mel, lh]);
 }
-function buildCanon() { // 파헬벨: 캐논 D장조 (주요 선율 몇 가지를 느리게)
-  const bass = 'D3 A2 B2 F#2 G2 D2 G2 A2'.split(' ');
-  const chords = ['F#3+A3', 'E3+C#4', 'D3+F#3', 'C#3+A3', 'B2+D3', 'F#3+A3', 'B2+D3', 'C#3+E3'];
-  const cyc = 7;
-  const lh = parseVoice(Array.from({ length: cyc }, () => bass.map((b, i) => `${b}+${chords[i]}:1`).join(' ')).join(' ') + ' D2+A2+F#3+D4:4', 0.34);
-  const A = 'F#5:1 E5:1 D5:1 C#5:1 B4:1 A4:1 B4:1 C#5:1', B = 'D5:1 C#5:1 B4:1 A4:1 G4:1 F#4:1 G4:1 E4:1';
-  const C = 'D4:.5 F#4:.5 A4:.5 G4:.5 F#4:.5 D4:.5 F#4:.5 E4:.5 D4:.5 B3:.5 D4:.5 A4:.5 G4:.5 B4:.5 A4:.5 G4:.5';
-  const mel = parseVoice(`r:16 ${A} ${B} ${C} ${A} ${B} F#4+D5:4`, 0.5);
-  return makePiece([lh, mel]);
+/** 마디별 악보 → 곡. 한 마디 안의 여러 성부는 " / "로 구분 */
+function barsPiece(beats, staves) {
+  const parts = [];
+  staves.forEach(({ bars, vel }) => bars.forEach((bar, i) => bar.split(' / ').forEach((v) => { if (v.trim()) parts.push(parseVoice(v, vel, i * beats)); })));
+  const p = makePiece(parts); p.len = Math.max(...staves.map((s) => s.bars.length)) * beats; return p;
 }
-function buildTwinkle() { // 모차르트: '아, 어머니께 말씀드릴게요' 주제 (반짝반짝 작은 별)
-  const mel = parseVoice(`C5:1 C5:1 G5:1 G5:1 A5:1 A5:1 G5:2 F5:1 F5:1 E5:1 E5:1 D5:1 D5:1 C5:2
-    G5:1 G5:1 F5:1 F5:1 E5:1 E5:1 D5:2 G5:1 G5:1 F5:1 F5:1 E5:1 E5:1 D5:2
-    C5:1 C5:1 G5:1 G5:1 A5:1 A5:1 G5:2 F5:1 F5:1 E5:1 E5:1 D5:1 D5:1 C5:2`, 0.42);
-  const CH = { C: 'C3+G3+E4', F: 'F2+C3+A3', G: 'G2+D3+B3' };
-  const prog = 'C C F C F C G C C F C G C F C G C C F C F C G C'.split(' ');
-  const lh = parseVoice(prog.map((c) => `${CH[c]}:2`).join(' '), 0.32);
-  return makePiece([mel, lh]);
+const e8 = (s) => s.trim().split(/\s+/).map((n) => n + ':.5').join(' ');   // 8분음표 줄
+const s16 = (s) => s.trim().split(/\s+/).map((n) => n + ':.25').join(' '); // 16분음표 줄
+
+/** 파헬벨: 캐논 D장조 — 받은 피아노 편곡 악보(Michael Daly 편곡) 1~34마디 + 끝맺음 2마디 */
+function buildCanon() {
+  const rh = [
+    e8('D4 F#4 A4 D5 C#4 E4 A4 C#5'), e8('B3 D4 F#4 B4 A3 C#4 F#4 A4'), e8('B3 D4 G4 B4 A3 D4 F#4 A4'), e8('B3 D4 G4 B4 C#4 E4 A4 C#5'),
+    'F#5:2 E5:2', 'D5:2 C#5:2', 'B4:2 A4:2', 'B4:2 C#5:2',
+    'D5+F#5:2 C#5+E5:2', 'B4+D5:2 A4+C#5:2', 'G4+B4:2 F#4+A4:2', 'G4+B4:2 A4+C#5:2',
+    'D4:1 F#4:1 A4:1 G4:1',
+    'B4:2 A4+C#5:2 / F#4:1 D4:1 F#4:1 E4:1',
+    'G4+B4:2 A4:2 / D4:1 B3:1 D4:1 F#4:1',
+    'D5:2 C#5+E5:2 / G4:1 B4:1 A4:1 G4:1',
+    'D5:2 C#5:2 / F#4:1 F#4:1 A4:1 G4:1',
+    'D5:1 F#5:1 A5:1 r:1 / B4:2 A4:1 A4:1',
+    'G4+B4:1 G4:1 F#4+A4:1 F#4+A4:1',
+    'D4+G4:1 B4+D5:1 D5:1.5 C#5:.5',
+    e8('D5 C#5 D5 D4 C#4 A4 E4 F#4'), e8('D4 D5 C#5 B4 C#5 F#5 A5 B5'),
+    e8('B4+G5 F#5 G4+E5 G5 A4+F#5 E5 A4+D5 C#5'),
+    e8('G4+B4 A4 D4+G4 F#4 E4 G4 F#4 C#4+E4') + ' / r:2 D4:2',
+    e8('D4 E4 F#4 G4 A4 E4 A4 G4'), e8('F#4 B4 A4 G4 A4 G4 F#4 E4'), e8('D4 B3 B4 C#5 D5 C#5 B4 A4'), e8('G4 F#4 E4 B4 A4 B4 A4 C#4+G4'),
+    'D4+F#4:1 F#5:1 E5:2', 'r:1 D5:1 F#5:2', 'B4:2 A4:2', 'B4:2 C#5:2',
+    'F#4+D5:1 D5+F#5:1 C#5+E5:2', 'r:1 B4+D5:1 D5+F#5:2',
+    'B4+D5:2 A4+C#5:2', 'D4+F#4+A4+D5:4',
+  ];
+  const l5 = [e8('D3 F#3 A3 D4 C#3 E3 A3 C#4'), e8('B2 D3 F#3 B3 A2 C#3 F#3 A3'), e8('B2 D3 G3 B3 A2 D3 F#3 A3'), e8('B2 D3 G3 B3 C#3 E3 A3 C#4')];
+  const lh = [
+    'D3+F#3:2 A2+A3:2', 'B2+D3:2 F#2+F#3:2', 'G2+D3:2 D3+F#3:2', 'G2+G3:2 A2+E3:2',
+    ...l5, ...l5,
+    'D3:2 A2:2', 'B2:2 F#3:2', 'G3:2 D3:2', 'G3:2 A3:2', 'D3+D4:2 A2+C#4:2',
+    'B2:2 F#2:2 / F#3:1 D3:1 F#3:1 E3:1',
+    'G2:2 D2+D3:2 / D3:1 B2:1',
+    'G2+G3:2 A2+E3:2 / r:2 A3:1 G3:1',
+    'D3+F#3:2 E3+A3:1 G3+C#4:1',
+    'D3+F#3:1 D3+F#3:1 F#3+A3:1 E3+A3:1',
+    'D3:1 B2:1 D3:1 F#3:1',
+    'G2+D3:1 G3+B3:1 A2+A3:1 E3+G3:1',
+    'D3:2 A2:2 / F#3:1 r:1 E3:1 C#3:1',
+    'B2:2 F#3+A3:2 / D3:1 F#3:1',
+    'G3:2 D3:2 / B3:1 r:1 A3:1 F#3:1',
+    'G2+D3:1 D4:1 A2+C#4:2',
+    e8('D3 E3 F#3 G3 A3 E3 A3 G3'), e8('F#3 B3 A3 G3 A3 G3 F#3 E3'), e8('D3 B2 B3 C#4 D4 C#4 B3 A3'), e8('G3 F#3 E3 B3 A3 G3 F#3 E3'),
+    e8('F#3 E3 F#3 G3 A3 E3 A3 G3'), e8('F#3 B3 A3 G3 A3 G3 F#3 E3'),
+    'G2+D3:2 A2+E3:2', 'D2+A2+D3:4',
+  ];
+  return barsPiece(4, [{ bars: rh, vel: 0.46 }, { bars: lh, vel: 0.34 }]);
+}
+
+/** 모차르트: '아, 어머니께 말씀드릴게요' 변주곡 K.265 — 받은 악보(Peters판)의 주제와 제1변주, 도돌이표대로 */
+function buildTwinkle() {
+  // 주제
+  const tA = ['C5:1 C5:1', 'G5:1 G5:1', 'A5:1 A5:1', 'G5:1 G5:1', 'F5:1 F5:1', 'E5:1 E5:1', 'D5:1 D5:.75 E5:.25', 'C5:2'];
+  const tAl = ['C3:1 C4:1', 'E4:1 C4:1', 'F4:1 C4:1', 'E4:1 C4:1', 'D4:1 B3:1', 'C4:1 A3:1', 'F3:1 G3:1', 'C3:2'];
+  const turn = (u, m, l) => `${u}:.0625 ${m}:.0625 ${l}:.0625 ${m}:.5625`;
+  const tB = ['G5:1 G5:1', 'F5:1 F5:1', 'E5:1 E5:1', 'D5:1 D5:1', 'G5:1 G5:1', 'F5:1 F5:1', `E5:1 ${turn('F5', 'E5', 'D5')} F5:.25`, 'E5:1 D5:1',
+    ...tA.slice(0, 6), `D5:1 ${turn('E5', 'D5', 'C5')} E5:.25`, 'C5:2'];
+  const tBl = ['E4:1 G3:1', 'D4:1 G3:1', 'C4:1 G3:1', 'B3:1 G3:1', 'E4:1 G3:1', 'D4:1 G3:1', 'C4:1 C4:.75 D4:.25', 'C4:1 B3:1 / G3:2', ...tAl];
+  // 제1변주
+  const v1A = [s16('D5 C5 B4 C5 B4 C5 B4 C5'), s16('A5 G5 F#5 G5 F#5 G5 F#5 G5'), s16('G#5 A5 C6 B5 D6 C6 B5 A5'),
+    s16('A5 G5 E6 D6 C6 B5 A5') + ' G5:.5', 'r:.25 ' + s16('F5 D6 C6 B5 A5 G5') + ' F5:.5', 'r:.25 ' + s16('E5 C6 B5 A5 G5 F5 E5'),
+    e8('D5 A5 G5 B4'), 'C5:1 r:1'];
+  const v1Al = ['C3:1 C4:1', 'E4:1 C4:1', 'F4:1 C4:1', 'C4+E4:1 r:.75 C#4:.25', 'D4:1 r:.75 B3:.25', 'C4:1 r:.75 A3:.25', 'F3:1 G3:1'];
+  const v1B = [s16('A5 G5 F#5 G5 F#5 G5 A5 G5'), s16('G5 F5 E5 F5 E5 F5 G5 F5'), s16('F5 E5 D#5 E5 D#5 E5 F5 E5'), s16('E5 D5 C#5 D5 C#5 D5 E5 D5'),
+    s16('A5 G5 F#5 G5 E6 C6 A5 G5'), s16('G5 F5 E5 F5 D6 B5 G5 F5'), s16('F5 E5 D#5 E5 C6 A5 F5 E5'), 'G5:.75 E5:.25 D5:1'];
+  const v1Bl = ['E4:1 G3:1', 'D4:1 G3:1', 'C4:1 G3:1', 'F4:1 G3:1', 'C4+E4:2', 'B3+D4:2', 'A3+C4:1 r:.75 A3+C4:.25', 'E4:.75 C4:.25 B3:1 / G3:2'];
+  const rh = [...tA, ...tA, ...tB, ...tB, 'r:2',
+    ...v1A, ...v1A.slice(0, 7), 'C5:1 r:1', ...v1B, ...v1A.slice(0, 7), 'C5:1 r:1', ...v1B, ...v1A.slice(0, 7), 'C5:2'];
+  const lh = [...tAl, ...tAl, ...tBl, ...tBl, 'r:2',
+    ...v1Al, 'C4:.5 G3:.5 E3:.5 G3:.5', ...v1Al, 'C4:1 C3:1', ...v1Bl, ...v1Al, 'C4:1 C3:1', ...v1Bl, ...v1Al, 'C4:1 C3:1'];
+  return barsPiece(2, [{ bars: rh, vel: 0.44 }, { bars: lh, vel: 0.34 }]);
 }
 
 /* ---------- 피아노 연주곡 (매번 조금씩 다르게) ---------- */
@@ -1559,8 +1622,8 @@ const TRACKS = [
   { id: 'cl_brahms', genre: 'classic', name: '브람스 · 자장가', icon: '🌙', desc: '가장 익숙한 자장가를 느리게', bpm: 60, build: buildBrahms },
   { id: 'cl_bach', genre: 'classic', name: '바흐 · 평균율 전주곡 C장조', icon: '🎼', desc: '잔잔하게 흐르는 분산 화음', bpm: 54, build: buildBach },
   { id: 'cl_satie', genre: 'classic', name: '사티 · 짐노페디 1번 (도입부)', icon: '🕯️', desc: '느리고 고요한 3박자', bpm: 66, build: buildSatie },
-  { id: 'cl_canon', genre: 'classic', name: '파헬벨 · 캐논 (주요 선율)', icon: '🎻', desc: '되풀이되는 낮은 음 위의 선율', bpm: 46, build: buildCanon },
-  { id: 'cl_twinkle', genre: 'classic', name: '모차르트 · 작은 별 주제', icon: '⭐', desc: '"반짝반짝 작은 별" 선율', bpm: 58, build: buildTwinkle },
+  { id: 'cl_canon', genre: 'classic', name: '파헬벨 · 캐논', icon: '🎻', desc: '피아노 편곡 악보의 앞부분 (약 3분)', bpm: 50, build: buildCanon },
+  { id: 'cl_twinkle', genre: 'classic', name: '모차르트 · 작은 별 변주곡', icon: '⭐', desc: '주제와 제1변주 (약 3분 30초)', bpm: 56, build: buildTwinkle },
   { id: 'pf_night', genre: 'piano', name: '잔잔한 밤', icon: '🌌', desc: '따뜻한 장조, 아주 느리게',
     gen: { bpm: 58, beats: 4, scale: 'G4 A4 C5 D5 E5 G5 A5 C6', lh: LH4, rhythms: RH4,
       chords: [{ lh: 'C3 G3 E4', tones: PC('C E G B') }, { lh: 'A2 E3 C4', tones: PC('A C E G') }, { lh: 'F2 C3 A3', tones: PC('F A C E') }, { lh: 'G2 D3 B3', tones: PC('G B D') }] } },
@@ -1657,21 +1720,23 @@ const Session = {
   addMinutes(n) {
     if (!this.active) return;
     if (this.endAt) this.endAt = Math.max(this.endAt, Date.now()) + n * 60000;
-    this.persist(); this.schedule(); SleepUI.updateInfo();
+    this.persist(); this.schedule(); SleepUI.updateInfo(); Player.updateLockScreen();
   },
   pauseSound() {
     if (!this.active || this.muted) return;
     this.muted = true; this.schedule();
-    if ('mediaSession' in navigator) try { navigator.mediaSession.playbackState = 'paused'; } catch (e) {}
-    SleepUI.updateInfo();
+    Player.setState('paused');
+    Player.sleepAfterFade(() => this.active && this.muted);
+    SleepUI.updateInfo(); Player.refreshUI();
   },
   resumeSound() {
     if (!this.active) return;
     Audio.unlock(); this.muted = false;
     if (!Audio.isPlaying()) Audio.applyMix(this.sounds);
-    this.schedule();
-    if ('mediaSession' in navigator) try { navigator.mediaSession.playbackState = 'playing'; } catch (e) {}
-    SleepUI.updateInfo();
+    const go = () => { this.schedule(); Audio.tickEvents(document.hidden); };
+    if (Audio.ctx && Audio.ctx.state !== 'running') Audio.ctx.resume().then(go, go); else go();
+    Player.setState('playing');
+    SleepUI.updateInfo(); Player.refreshUI();
   },
   /** reason: 'timer' | 'user' | 'stopped' */
   end(reason) {
@@ -1691,7 +1756,7 @@ const Session = {
     if (!this.active) return;
     const rem = this.remaining();
     if (rem !== null && rem <= 0.3) { this.end('timer'); return; }
-    if (Audio.ctx && Audio.ctx.state !== 'running' && !this.muted) Audio.ctx.resume().then(() => this.schedule()).catch(() => {});
+    if (Audio.ctx && Audio.ctx.state !== 'running' && !this.muted) Audio.ctx.resume().then(() => { this.schedule(); Audio.tickEvents(); }).catch(() => {});
     if (Audio.out === 'stream' && Audio.el && Audio.el.paused && !this.muted) Audio.el.play().catch(() => {});
     this.schedule();
     if (Wake.wanted && !Wake.lock) Wake.on();
@@ -1878,6 +1943,102 @@ setInterval(() => {
   const r = Session.remaining();
   $$('.js-remain').forEach((el) => { el.textContent = r === null ? '타이머 없음' : '남은 시간 ' + fmtMMSS(r); });
 }, 1000);
+
+/* =========================================================
+   음악 앱처럼: 잠금 화면 컨트롤 · 백그라운드 · 시스템 중단 처리
+   (수면 세션과 '미리 듣기' 모두 같은 방식으로 다룸)
+   ========================================================= */
+const Player = {
+  previewPaused: false,
+  active() { return Session.active || Mixer.previewing; },
+  sounds() { return Session.active ? Session.sounds : Mixer.cur; },
+  track() { return Object.keys(this.sounds() || {}).find(isTrack) || null; },
+  setState(st) { if ('mediaSession' in navigator) try { navigator.mediaSession.playbackState = st; } catch (e) {} },
+  /** 소리를 서서히 줄인 뒤 오디오를 쉬게 해서 배터리 절약 */
+  sleepAfterFade(still) {
+    setTimeout(() => {
+      if (!still() || !Audio.ctx) return;
+      Audio.ctx.suspend().catch(() => {});
+      if (Audio.el && Audio.out === 'stream') { Audio._selfPause = true; Audio.el.pause(); setTimeout(() => { Audio._selfPause = false; }, 300); }
+    }, 1200);
+  },
+  pause() {
+    if (Session.active) { Session.pauseSound(); return; }
+    if (!Mixer.previewing || this.previewPaused || !Audio.ctx) return;
+    this.previewPaused = true;
+    const p = Audio.fader.gain, t = Audio.ctx.currentTime;
+    p.cancelScheduledValues(t); p.setValueAtTime(p.value, t); p.linearRampToValueAtTime(0, t + 0.8);
+    this.setState('paused'); this.sleepAfterFade(() => this.previewPaused); this.refreshUI();
+  },
+  resume() {
+    if (Session.active) { Session.resumeSound(); return; }
+    if (!Mixer.previewing) return;
+    this.previewPaused = false;
+    Audio.unlock();
+    const go = () => { const p = Audio.fader.gain, t = Audio.ctx.currentTime; p.cancelScheduledValues(t); p.setValueAtTime(p.value, t); p.linearRampToValueAtTime(1, t + 1); Audio.tickEvents(document.hidden); };
+    if (Audio.ctx.state !== 'running') Audio.ctx.resume().then(go, go); else go();
+    this.setState('playing'); this.refreshUI();
+  },
+  stop() { if (Session.active) Session.end('stopped'); else if (Mixer.previewing) { this.previewPaused = false; Mixer.stopPreview(); } this.setState('none'); },
+  /** 같은 장르 안에서 이전/다음 곡 */
+  skip(dir) {
+    const cur = this.track(); if (!cur) return;
+    const list = SOUNDS.filter((s) => s.group === 'track' && s.genre === SOUND_MAP[cur].genre);
+    const next = list[(list.findIndex((s) => s.id === cur) + dir + list.length) % list.length];
+    if (Session.active && Session.muted) Session.resumeSound();
+    if (Mixer.previewing && this.previewPaused) this.resume();
+    if (!Session.active) Mixer.cur = deepCopy(this.sounds());
+    else Mixer.cur = deepCopy(Session.sounds);
+    Mixer.toggle(next.id);
+    if (Session.active) { Session.name = mixLabel(Mixer.cur); Session.persist(); }
+    this.updateLockScreen(); this.refreshUI();
+  },
+  /** 시스템이 재생을 멈췄을 때(전화, 이어폰 분리 등): 음악 앱처럼 일시정지 상태로 */
+  systemPaused() {
+    if (!this.active()) return;
+    if (Session.active ? Session.muted : this.previewPaused) return;
+    this.pause();
+  },
+  onCtxState() {
+    const st = Audio.ctx && Audio.ctx.state;
+    if (!this.active()) return;
+    const paused = Session.active ? Session.muted : this.previewPaused;
+    if (st === 'running' && !paused) this.setState('playing');
+    else if (st === 'interrupted') this.setState('paused');
+  },
+  /** 잠금 화면·알림창에 곡 이름과 재생/일시정지/이전/다음/정지 버튼 표시 */
+  updateLockScreen(title) {
+    if (!('mediaSession' in navigator) || !this.active()) return;
+    const tr = this.track();
+    const name = title || (Session.active ? Session.name : Mixer.curName || mixLabel(Mixer.cur)) || '수면 소리';
+    const end = Session.active && Session.endAt ? ' · ' + DateK.hm(new Date(Session.endAt)) + '에 꺼져요' : '';
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: tr ? SOUND_MAP[tr].name : name, artist: APP_NAME + end,
+        album: tr ? (SOUND_MAP[tr].genre === 'classic' ? '클래식' : '피아노 연주곡') + (Object.keys(this.sounds()).length > 1 ? ' + 자연 소리' : '') : name,
+        artwork: [{ src: './icons/icon-192.png', sizes: '192x192', type: 'image/png' }, { src: './icons/icon-512.png', sizes: '512x512', type: 'image/png' }],
+      });
+      const h = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch (e) {} };
+      h('play', () => this.resume());
+      h('pause', () => this.pause());
+      h('stop', () => this.stop());
+      h('nexttrack', tr ? () => this.skip(1) : null);
+      h('previoustrack', tr ? () => this.skip(-1) : null);
+      this.setState((Session.active ? Session.muted : this.previewPaused) ? 'paused' : 'playing');
+    } catch (e) {}
+  },
+  refreshUI() {
+    if (Overlay.active) { SleepUI.updateInfo(); return; }
+    if (['music', 'home'].includes(Router.current)) Router.show(Router.current, Router.param);
+    else if (Router.current === 'sound') Mixer.refreshStates();
+  },
+  /** 화면으로 돌아왔을 때: 멈춰 있던 오디오 깨우기 */
+  onVisible() {
+    if (!Mixer.previewing || Session.active || this.previewPaused || !Audio.ctx) return;
+    if (Audio.ctx.state !== 'running') Audio.ctx.resume().then(() => Audio.tickEvents(), () => {});
+    if (Audio.out === 'stream' && Audio.el.paused) Audio.el.play().catch(() => {});
+  },
+};
 /* =========================================================
    소리 화면: 믹서 · 프리셋 · 내 믹스 · 타이머
    ========================================================= */
@@ -1903,16 +2064,16 @@ const Mixer = {
   },
   vol(id, v) { this.cur[id] = v; if (this.live()) Audio.setVol(id, v); this.remember(); },
   togglePreview() {
-    if (this.previewing || (Session.active && Audio.isPlaying())) { this.stopPreview(); return; }
+    if (this.previewing || (Session.active && Audio.isPlaying())) { this.stopPreview(); Player.setState('none'); return; }
     if (!Object.keys(this.cur).length) { toast('먼저 소리를 하나 이상 켜 주세요'); return; }
     if (!Audio.unlock()) { toast('이 기기에서는 소리를 쓸 수 없어요'); return; }
-    this.previewing = true;
+    this.previewing = true; Player.previewPaused = false;
     if (!Session.active) { const p = Audio.fader.gain, t = Audio.ctx.currentTime; p.cancelScheduledValues(t); p.setValueAtTime(p.value, t); p.linearRampToValueAtTime(1, t + 0.5); }
     Audio.applyMix(this.cur); Audio.mediaSession(this.curName || mixLabel(this.cur));
     this.refreshStates();
   },
   stopPreview() {
-    this.previewing = false;
+    this.previewing = false; Player.previewPaused = false;
     if (Session.active) Session.end('user'); else { Audio.stopAll(); Audio.idleSuspend(); }
     this.refreshStates();
   },
@@ -2093,6 +2254,12 @@ document.addEventListener('click', (e) => {
    음악 화면: 장르 고르기 · 곡 고르기 · 타이머
    ========================================================= */
 const GENRES = [['classic', '🎻 클래식'], ['piano', '🎹 피아노 연주곡']];
+const ICO = {
+  prev: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h2.5v14H6zM20 5v14L9.5 12z"/></svg>',
+  next: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 5H18v14h-2.5zM4 5l10.5 7L4 19z"/></svg>',
+  pause: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 5h4v14h-4zM13.5 5h4v14h-4z"/></svg>',
+  play: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15L19.5 12z"/></svg>',
+};
 const curTrack = () => Object.keys(Mixer.cur).find(isTrack) || null;
 
 SCREENS.music = renderMusic;
@@ -2118,12 +2285,14 @@ function renderMusic() {
   </div>
   <div class="card">
     <h2>타이머</h2>
-    <p class="faint">정한 시간이 되면 ${st.fadeMin}분 동안 서서히 작아진 뒤 꺼져요. 화면을 꺼 두어도 되지만, 기기에 따라 화면이 꺼지면 소리가 멈출 수 있어요 (설정 › 소리 이어짐 점검).</p>
+    <p class="faint">정한 시간이 되면 ${st.fadeMin}분 동안 서서히 작아진 뒤 꺼져요. 음악 앱처럼 화면을 끄거나 다른 앱으로 가도 계속 재생되고, 타이머도 그대로 동작해요.</p>
     ${timerPickerHTML('mu')}
   </div>
   <div class="player card accent" id="muPlayer">
-    ${playing ? `<div class="row nowrap"><span class="grow"><b>♪ ${esc(Session.name)}</b><br><span class="dim small js-remain">${Session.endAt ? '남은 시간 ' + fmtMMSS(Session.remaining()) : '타이머 없음'}</span></span></div>
-      <div class="btns three mt-s"><button class="btn" id="muMore" ${Session.endAt ? '' : 'disabled'}>＋5분</button><button class="btn" id="muStop">■ 정지</button><button class="btn primary" id="muScreen">🌙 화면</button></div>`
+    ${playing ? `<div class="row nowrap"><span class="grow"><b>♪ ${esc(Session.name)}</b><br><span class="dim small js-remain">${Session.endAt ? '남은 시간 ' + fmtMMSS(Session.remaining()) : '타이머 없음'}</span>${Session.muted ? ' <span class="dim small">· 일시정지</span>' : ''}</span></div>
+      <div class="btns three mt-s"><button class="btn big" id="muPrev" aria-label="이전 곡" ${curTrack() ? '' : 'disabled'}>${ICO.prev}</button><button class="btn big primary" id="muPause" aria-label="${Session.muted ? '다시 재생' : '일시정지'}">${Session.muted ? ICO.play : ICO.pause}</button><button class="btn big" id="muNext" aria-label="다음 곡" ${curTrack() ? '' : 'disabled'}>${ICO.next}</button></div>
+      <div class="btns three mt-s"><button class="btn" id="muMore" ${Session.endAt ? '' : 'disabled'}>＋5분</button><button class="btn" id="muStop">■ 정지</button><button class="btn" id="muScreen">🌙 화면</button></div>
+      <p class="faint center" style="margin:8px 0 0">화면을 끄거나 다른 앱으로 가도 계속 재생돼요. 잠금 화면에서도 조절할 수 있어요.</p>`
     : `<p class="dim small center" style="margin:0 0 8px">${curTrack() ? '♪ ' + esc(SOUND_MAP[curTrack()].name) : '곡을 골라 주세요'} · 타이머 ${timerLabel(st.timerMin)}</p>
       <div class="btns"><button class="btn big primary" id="muPlay" ${Audio.ok ? '' : 'disabled'}>▶ 재생</button><button class="btn big" id="muSleep" ${Audio.ok ? '' : 'disabled'}>🌙 잠들기</button></div>`}
   </div>`;
@@ -2147,6 +2316,9 @@ function renderMusic() {
   };
   const sl = $('#muSleep');
   if (sl) sl.onclick = () => { if (!curTrack()) { toast('들을 곡을 먼저 골라 주세요'); return; } Mixer.previewing = false; startSleep({ name: mixLabel(Mixer.cur), sounds: Mixer.cur }); };
+  const mp = $('#muPause'); if (mp) mp.onclick = () => { if (Session.muted) Player.resume(); else Player.pause(); };
+  const mpr = $('#muPrev'); if (mpr) mpr.onclick = () => Player.skip(-1);
+  const mnx = $('#muNext'); if (mnx) mnx.onclick = () => Player.skip(1);
   const mm = $('#muMore'); if (mm) mm.onclick = () => { Session.addMinutes(5); toast('5분 늘렸어요'); renderMusic(); };
   const ms = $('#muStop'); if (ms) ms.onclick = () => { Session.end('user'); };
   const mscr = $('#muScreen'); if (mscr) mscr.onclick = () => SleepUI.open(true);
@@ -3108,8 +3280,10 @@ function renderSettings() {
   </div>
 
   <div class="card"><h2>화면이 꺼졌을 때</h2>
-    ${switchRow('sScreenOff', '화면이 꺼져도 소리 계속 재생 (화면 꺼짐 허용)', st.allowScreenOff)}
-    <p class="faint">끄면(기본) 잠들기 화면이 켜진 동안 화면이 꺼지지 않게 해요. 켜면 화면이 꺼지게 두고 소리만 이어서 재생해요. 기기에 따라 화면이 꺼지면 소리가 멈출 수 있어 아래 점검을 먼저 해 보세요.</p>
+    <p class="dim small">소리와 음악은 음악 앱처럼 화면을 끄거나 다른 앱으로 넘어가도 계속 재생돼요. 잠금 화면·알림창에서 재생/일시정지, 이전/다음 곡, 정지를 할 수 있어요.</p>
+    ${switchRow('sScreenOff', '잠들기 화면에서도 화면 꺼짐 허용 (켜 두기 추천)', st.allowScreenOff)}
+    <p class="faint">켜 두면(기본) 잠들기 화면에서도 휴대폰 화면이 평소처럼 꺼지고 소리만 이어져요. 끄면 잠들기 화면이 켜진 동안 화면을 어둡게 켜 둬요 — 화면이 꺼지면 소리가 끊기는 기기라면 끄고 쓰세요.</p>
+    <p class="faint">아이폰은 iOS 17 이상에서 화면이 꺼져도, 무음 스위치를 켜 둬도 소리가 나도록 설정돼요. 저전력 모드에서는 기기가 앱을 멈출 수 있어요.</p>
     ${!Wake.supported ? '<p class="notice warn small">이 브라우저는 화면 켜짐 유지(Wake Lock)를 지원하지 않아요. 기기 설정에서 화면 꺼짐 시간을 길게 해 두면 도움이 돼요.</p>' : ''}
     <h3 class="mt">소리 이어짐 점검</h3>
     <p class="dim small">10초 동안 테스트 소리(종소리 10번)를 틀어요. 소리가 나는 동안 화면을 껐다가 다시 켜서, 소리가 계속 들렸는지 확인해 주세요.</p>
@@ -3378,7 +3552,7 @@ SCREENS.about = function () {
     <p><b>소리</b> — 여러 소리를 켜고 볼륨을 맞춘 뒤 "내 믹스"로 저장할 수 있어요.</p>
     <p><b>음악</b> — 클래식이나 피아노 연주곡을 한 곡 골라 타이머와 함께 들어요. 시간이 되면 서서히 작아지며 꺼지고, 자연 소리와 섞어 들을 수도 있어요.</p>
     <p><b>기록</b> — 아침에 잠든·일어난 시각과 수면의 질을 적어요. 자정을 넘겨도 "잠든 날 저녁" 날짜로 묶이고, 낮 12시에 하루가 바뀌어요.</p>
-    <p><b>화면이 꺼지면 소리가 멈추는 기기</b> — 설정 › 소리 이어짐 점검을 해 보고, 끊긴다면 잠들기 화면을 어둡게 켜 둔 채로 사용해 주세요.</p>
+    <p><b>화면 끄고 듣기</b> — 음악 앱처럼 화면을 끄거나 다른 앱을 써도 계속 재생되고, 잠금 화면에서 재생/일시정지·이전/다음 곡을 조절할 수 있어요. 기기에 따라 끊긴다면 설정 › 소리 이어짐 점검을 해 보고, 잠들기 화면을 어둡게 켜 둔 채로 사용해 주세요.</p>
     <p><b>데이터</b> — 이 기기에만 저장돼요. 메뉴 › 저장·불러오기에서 가끔 백업해 주세요.</p></div>
   <div class="card soft"><p class="small" style="margin:0">모든 소리와 음악은 앱 안에서 코드로 직접 만들어요. 클래식 곡은 저작권이 끝난 옛 곡을 편곡했어요. 인터넷이 없어도 동작하고, 로그인이나 서버 전송이 없어요.</p></div>`;
 };
@@ -3389,6 +3563,8 @@ SCREENS.about = function () {
 function init() {
   Store.load();
   Theme.init();
+  // 1.3.0: 음악 앱처럼 화면을 꺼도 재생 — 기존 사용자도 한 번 켜 줌 (점검에서 끊긴다고 했던 기기는 그대로)
+  if (!S().bgPlayV13) { S().bgPlayV13 = true; if (!(S().audioCheck && S().audioCheck.ok === false)) S().allowScreenOff = true; Store.saveSoon(); }
   Mixer.init();
   SleepUI.init();
   $('#breathStop').onclick = () => Breath.close();
@@ -3407,7 +3583,7 @@ function init() {
   document.addEventListener('pointerdown', warm, true);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { Store.save(); return; }
-    Session.onVisible();
+    Session.onVisible(); Player.onVisible();
     if ((Breath.running || Relax.running) && !Wake.lock) Wake.on();
     if (Router.current === 'home' && !Overlay.active) renderHome();
   });
